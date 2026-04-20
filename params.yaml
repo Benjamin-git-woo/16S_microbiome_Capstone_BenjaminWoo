@@ -1,0 +1,34 @@
+# Input/Output
+input: "data/samplesheet_corrected.tsv"
+metadata: "data/metadata_corrected.tsv"
+outdir: "results"
+
+# Primers (16S V4-V5 region)
+FW_primer: "GTGYCAGCMGCCGCGGTAA"  # 515F
+RV_primer: "CCGYCAATTYMTTTRAGTTT"  # 926R
+
+# Read Quality & Trimming (optional adjustment after checking FastQC)
+# Leaving commented to auto-detect, or specify after QC check:
+# trunclenf: 240
+# trunclenr: 200
+# trunc_qmin: 25  # Median quality threshold for auto-truncation
+# max_ee: 2       # Maximum expected errors
+
+# DADA2 Settings
+dada2_threads: 4        # Adjust based on available CPUs
+dada2_nreads: 100000    # Reads for error model learning
+sample_inference: "pseudo"  
+
+# Taxonomic Classification
+dada_ref_taxonomy: "silva"  # Silva database for 16S
+
+# Diversity Analysis
+diversity_rarefaction_depth: 45000  # Set to lowest sample read count
+
+# Resource Limits (Set based on my 16GB system)
+max_memory: "14.GB"
+max_cpus: 6
+
+# Platform-specific (uncomment if applicable)
+# illumina_novaseq: true  
+# Only if using NovaSeq data, some sequencing service providers use this.
