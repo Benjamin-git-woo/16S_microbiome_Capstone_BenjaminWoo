@@ -1,20 +1,9 @@
 #!/usr/bin/env Rscript
 #
-# Multi-Output Taxonomic Analysis for V4-V5 16S Amplicon Data
-# This generates horizontal bar charts
+# Multi-Output Taxonomic Analysis for V3-V4 16S Amplicon Data
+# HORIZONTAL BAR CHARTS for easier comparison across samples
 # Generates individual sample plots, condition-grouped plots, and comparisons
 #
-
-#Install R packages if missing
-install_if_missing <- function(pkg) {
-  if (!requireNamespace(pkg, quietly = TRUE)) {
-    install.packages(pkg)
-  }
-}
-
-install_if_missing("tidyverse")
-install_if_missing("ggplot2")
-install_if_missing("RColorBrewer")
 
 library(tidyverse)
 library(ggplot2)
@@ -284,9 +273,9 @@ aggregated_data <- classified_data %>%
   group_by(Sample, DisplayName) %>%
   summarise(TotalCount = sum(Count), .groups = "drop")
 
-# ============================================================================
+# ========================================================================
 # IDENTIFY TOP N TAXA (GLOBALLY)
-# ============================================================================
+# ========================================================================
 
 top_taxa <- aggregated_data %>%
   group_by(DisplayName) %>%
@@ -295,7 +284,67 @@ top_taxa <- aggregated_data %>%
   slice_head(n = TOP_N) %>%
   pull(DisplayName)
 
-cat(sprintf("✓ Top %d most abundant taxa identified:\n", TOP_N))
+# ---------------------------------------------------------------------------
+# RANKED TAXA TABLE + TOP_N CUTOFFS
+# ---------------------------------------------------------------------------
+
+ranked_taxa <- aggregated_data %>%
+  group_by(DisplayName) %>%
+  summarise(GlobalCount = sum(TotalCount), .groups = "drop") %>%
+  mutate(
+    GlobalPercent = 100 * GlobalCount / sum(GlobalCount)
+  ) %>%
+  arrange(desc(GlobalCount)) %>%
+  mutate(
+    Rank = row_number(),
+    CumulativePercent = cumsum(GlobalPercent),
+    InTopN = Rank <= TOP_N
+  )
+cutoff_rank <- min(TOP_N, nrow(ranked_taxa))
+
+topN_cutoff_global <- ranked_taxa %>%
+  filter(Rank == cutoff_rank) %>%
+  pull(GlobalPercent)
+
+topN_total_coverage <- ranked_taxa %>%
+  filter(Rank <= TOP_N) %>%
+  summarise(Coverage = sum(GlobalPercent)) %>%
+  pull(Coverage)
+
+cat(sprintf("Top %d taxa account for %.2f%% of total abundance globally\n",
+            cutoff_rank, topN_total_coverage))
+cat(sprintf("The %dth-ranked taxon contributes %.2f%% globally\n",
+            cutoff_rank, topN_cutoff_global))
+cat(sprintf("Therefore, any taxon outside the top %d contributes < %.2f%% globally\n\n",
+            cutoff_rank, topN_cutoff_global))
+
+per_sample_taxon_ra <- aggregated_data %>%
+  group_by(Sample) %>%
+  mutate(
+    SampleTotal = sum(TotalCount),
+    RelativeAbundance = 100 * TotalCount / SampleTotal
+  ) %>%
+  ungroup()
+
+non_topN_taxa <- per_sample_taxon_ra %>%
+  filter(!DisplayName %in% top_taxa)
+
+max_non_topN_in_any_sample <- if (nrow(non_topN_taxa) > 0) {
+  non_topN_taxa %>%
+    summarise(MaxRA = max(RelativeAbundance, na.rm = TRUE)) %>%
+    pull(MaxRA)
+} else {
+  NA_real_
+}
+
+if (!is.na(max_non_topN_in_any_sample)) {
+  cat(sprintf("Largest non-top-%d taxon in any single sample: %.2f%%\n\n",
+              TOP_N, max_non_topN_in_any_sample))
+} else {
+  cat(sprintf("No taxa fall outside the top %d.\n\n", TOP_N))
+}
+
+cat(sprintf("✓ Top %d most abundant taxa identified:\n", cutoff_rank))
 for (i in seq_along(top_taxa)) {
   cat(sprintf("  %2d. %s\n", i, top_taxa[i]))
 }
@@ -353,22 +402,25 @@ plot_data <- add_triplicate_info(plot_data)
 # COLOR PALETTE
 # ============================================================================
 
-taxa_levels <- c(top_taxa, "Others (combined)")
-
-if (HAS_PALS) {
-  taxa_cols <- pals::glasbey(length(top_taxa))
-} else {
-  base_colors <- c(
-    RColorBrewer::brewer.pal(12, "Set3"),
-    RColorBrewer::brewer.pal(8, "Dark2"),
-    RColorBrewer::brewer.pal(9, "Set1"),
-    RColorBrewer::brewer.pal(8, "Accent"),
-    RColorBrewer::brewer.pal(8, "Set2")
-  )
-  idx <- c(seq(1, length(base_colors), by = 2), seq(2, length(base_colors), by = 2))
-  base_colors <- base_colors[idx]
-  taxa_cols <- base_colors[seq_len(length(top_taxa))]
+get_taxa_colours <- function(n_taxa) {
+  if (HAS_PALS) {
+    pals::glasbey(n_taxa)
+  } else {
+    base_colors <- c(
+      RColorBrewer::brewer.pal(12, "Set3"),
+      RColorBrewer::brewer.pal(8, "Dark2"),
+      RColorBrewer::brewer.pal(9, "Set1"),
+      RColorBrewer::brewer.pal(8, "Accent"),
+      RColorBrewer::brewer.pal(8, "Set2")
+    )
+    idx <- c(seq(1, length(base_colors), by = 2), seq(2, length(base_colors), by = 2))
+    base_colors <- base_colors[idx]
+    rep(base_colors, length.out = n_taxa)
+  }
 }
+
+taxa_levels <- c(top_taxa, "Others (combined)")
+taxa_cols <- get_taxa_colours(length(top_taxa))
 
 color_palette <- setNames(
   c(taxa_cols, "#BDBDBD"),
@@ -397,6 +449,8 @@ apply_legend_rules <- function(p, position = LEGEND_POSITION_DEFAULT) {
 # ============================================================================
 # MERGE WITH METADATA
 # ============================================================================
+
+metadata_clean <- NULL
 
 if (!is.null(metadata)) {
   idx <- grep("^sample", colnames(metadata), ignore.case = TRUE)[1]
@@ -446,6 +500,103 @@ if (!is.null(metadata)) {
 }
 
 cat("✓ Output directories created in:", base_output_dir, "\n\n")
+
+# ========================================================================
+# CONDITION-SPECIFIC TOP N TAXA (POOLED WITHIN CONDITION)
+# Keeps the global top-N workflow intact and adds a separate per-condition one
+# ========================================================================
+
+condition_ranked_taxa <- NULL
+condition_top30_summary <- NULL
+condition_plot_data <- NULL
+
+if (!is.null(metadata_clean) && "condition" %in% colnames(metadata_clean)) {
+  
+  dir.create(file.path(base_output_dir, "condition_top30_pooled"), showWarnings = FALSE)
+  
+  aggregated_data_condition <- aggregated_data %>%
+    left_join(metadata_clean %>% select(Sample, condition), by = "Sample") %>%
+    filter(!is.na(condition))
+  
+  condition_ranked_taxa <- aggregated_data_condition %>%
+    group_by(condition, DisplayName) %>%
+    summarise(ConditionCount = sum(TotalCount), .groups = "drop") %>%
+    group_by(condition) %>%
+    arrange(desc(ConditionCount), .by_group = TRUE) %>%
+    mutate(
+      Rank = row_number(),
+      ConditionTotal = sum(ConditionCount),
+      ConditionPercent = 100 * ConditionCount / ConditionTotal,
+      CumulativePercent = cumsum(ConditionPercent),
+      CutoffRank = min(TOP_N, n()),
+      InTopN = Rank <= CutoffRank
+    ) %>%
+    ungroup()
+  
+  condition_top30_summary <- condition_ranked_taxa %>%
+    group_by(condition) %>%
+    summarise(
+      NTaxa = n(),
+      CutoffRank = min(TOP_N, n()),
+      TopNCoverage = sum(ConditionPercent[Rank <= min(TOP_N, n())]),
+      CutoffTaxonPercent = ConditionPercent[Rank == min(TOP_N, n())][1],
+      .groups = "drop"
+    ) %>%
+    mutate(
+      OutsideTopNPercent = 100 - TopNCoverage
+    )
+  
+  condition_top_taxa <- condition_ranked_taxa %>%
+    filter(InTopN) %>%
+    transmute(condition, DisplayName, KeepTaxon = TRUE)
+  
+  condition_plot_data <- aggregated_data_condition %>%
+    left_join(condition_top_taxa, by = c("condition", "DisplayName")) %>%
+    mutate(
+      TaxonGroup = ifelse(!is.na(KeepTaxon), DisplayName, "Others (combined)")
+    ) %>%
+    group_by(condition, TaxonGroup) %>%
+    summarise(TotalCount = sum(TotalCount), .groups = "drop") %>%
+    group_by(condition) %>%
+    mutate(
+      RelativeAbundance = 100 * TotalCount / sum(TotalCount)
+    ) %>%
+    ungroup()
+  
+  cat("✓ Condition-specific top taxa calculated\n")
+  for (i in seq_len(nrow(condition_top30_summary))) {
+    cat(sprintf(
+      "  %s: top %d taxa cover %.2f%%; outside top %d = %.2f%%\n",
+      condition_top30_summary$condition[i],
+      condition_top30_summary$CutoffRank[i],
+      condition_top30_summary$TopNCoverage[i],
+      condition_top30_summary$CutoffRank[i],
+      condition_top30_summary$OutsideTopNPercent[i]
+    ))
+  }
+  cat("\n")
+}
+
+write.table(
+  ranked_taxa,
+  file.path(base_output_dir, "summary_stats", paste0("ranked_taxa_top", TOP_N, "_cutoff.tsv")),
+  sep = "\t", row.names = FALSE, quote = FALSE
+)
+
+non_topN_by_sample <- per_sample_taxon_ra %>%
+  filter(!DisplayName %in% top_taxa) %>%
+  arrange(desc(RelativeAbundance))
+
+write.table(
+  non_topN_by_sample,
+  file.path(base_output_dir, "summary_stats", paste0("non_top", TOP_N, "_by_sample.tsv")),
+  sep = "\t", row.names = FALSE, quote = FALSE
+)
+
+cat("✓ Exported:", file.path(base_output_dir, "summary_stats",
+    paste0("ranked_taxa_top", TOP_N, "_cutoff.tsv")), "\n")
+cat("✓ Exported:", file.path(base_output_dir, "summary_stats",
+    paste0("non_top", TOP_N, "_by_sample.tsv")), "\n\n")
 
 # ============================================================================
 # PLOTTING FUNCTION: INDIVIDUAL SAMPLE (HORIZONTAL)
@@ -748,6 +899,95 @@ plot_condition_comparison_horizontal <- function(data, conditions, output_dir) {
   return(filename)
 }
 
+plot_condition_top30_pooled_horizontal <- function(plot_data, ranked_data, summary_data, condition_name, output_dir) {
+  
+  cond_top_taxa <- ranked_data %>%
+    filter(condition == condition_name, InTopN) %>%
+    arrange(Rank) %>%
+    pull(DisplayName)
+  
+  cond_summary <- summary_data %>%
+    filter(condition == condition_name)
+  
+  cond_data <- plot_data %>%
+    filter(condition == condition_name) %>%
+    mutate(
+      condition = factor(condition),
+      TaxonGroup = factor(TaxonGroup, levels = c(cond_top_taxa, "Others (combined)"))
+    )
+  
+  cond_cols <- get_taxa_colours(length(cond_top_taxa))
+  cond_palette <- setNames(
+    c(cond_cols, "#BDBDBD"),
+    c(cond_top_taxa, "Others (combined)")
+  )
+  
+  p <- ggplot(cond_data, aes(x = RelativeAbundance, y = condition, fill = TaxonGroup)) +
+    geom_col(color = "black", width = 0.8) +
+    scale_fill_manual(values = cond_palette, drop = FALSE) +
+    scale_x_continuous(expand = c(0, 0), limits = c(0, 100)) +
+    labs(
+      title = paste("Condition-specific top taxa:", condition_name),
+      subtitle = sprintf(
+        "Top %d taxa cover %.2f%%; outside top %d = %.2f%%",
+        cond_summary$CutoffRank,
+        cond_summary$TopNCoverage,
+        cond_summary$CutoffRank,
+        cond_summary$OutsideTopNPercent
+      ),
+      x = "Relative Abundance (%)",
+      y = NULL,
+      fill = "Taxon"
+    ) +
+    theme_minimal(base_size = 12) +
+    theme(
+      axis.text.y = element_blank(),
+      axis.ticks.y = element_blank(),
+      legend.position = "right",
+      legend.text = element_text(size = 9),
+      panel.grid.major.y = element_blank(),
+      panel.grid.minor = element_blank(),
+      plot.title = element_text(hjust = 0.5, face = "bold"),
+      plot.subtitle = element_text(hjust = 0.5)
+    )
+  
+  filename <- file.path(
+    output_dir,
+    paste0(gsub("[^A-Za-z0-9_-]", "_", condition_name), "_condition_top30_pooled.png")
+  )
+  
+  ggsave(filename, p, width = 13, height = 4.5, dpi = 300)
+  filename
+}
+
+# ========================================================================
+# GENERATE CONDITION-SPECIFIC TOP N POOLED PLOTS
+# ========================================================================
+
+if (!is.null(condition_plot_data)) {
+  cat("========================================================================\n")
+  cat("Generating Condition-Specific Top Taxa Plots (Pooled)\n")
+  cat("========================================================================\n")
+  
+  condition_top30_files <- c()
+  all_conditions <- unique(condition_plot_data$condition)
+  
+  for (cond in all_conditions) {
+    cat("  Condition-specific top taxa:", cond, "...")
+    filename <- plot_condition_top30_pooled_horizontal(
+      condition_plot_data,
+      condition_ranked_taxa,
+      condition_top30_summary,
+      cond,
+      file.path(base_output_dir, "condition_top30_pooled")
+    )
+    condition_top30_files <- c(condition_top30_files, filename)
+    cat(" ✓\n")
+  }
+  
+  cat("✓ Generated", length(condition_top30_files), "condition-specific pooled top-taxa plots\n\n")
+}
+
 # ============================================================================
 # GENERATE MAIN HORIZONTAL PLOT (ALL SAMPLES)
 # ============================================================================
@@ -923,6 +1163,22 @@ stats_file3 <- file.path(base_output_dir, "summary_stats", "abundance_summary.ts
 write.table(abundance_summary, stats_file3, sep = "\t", row.names = FALSE, quote = FALSE)
 cat("✓ Exported:", stats_file3, "\n\n")
 
+if (!is.null(condition_ranked_taxa)) {
+  stats_file4 <- file.path(
+    base_output_dir, "summary_stats",
+    paste0("condition_ranked_taxa_top", TOP_N, "_cutoff.tsv")
+  )
+  write.table(condition_ranked_taxa, stats_file4, sep = "\t", row.names = FALSE, quote = FALSE)
+  cat("✓ Exported:", stats_file4, "\n")
+  
+  stats_file5 <- file.path(
+    base_output_dir, "summary_stats",
+    paste0("condition_top", TOP_N, "_summary.tsv")
+  )
+  write.table(condition_top30_summary, stats_file5, sep = "\t", row.names = FALSE, quote = FALSE)
+  cat("✓ Exported:", stats_file5, "\n")
+}
+
 # ============================================================================
 # FINAL SUMMARY
 # ============================================================================
@@ -935,9 +1191,10 @@ cat("📊 Summary:\n")
 cat("  - Samples analyzed:", length(unique(plot_data$Sample)), "\n")
 cat("  - Top taxa displayed:", length(top_taxa), "\n")
 cat("  - Total plots generated:",
-    2 + length(individual_files) + length(overview_files) +
+   2 + length(individual_files) + length(overview_files) +
     ifelse(exists("grouped_files"), length(grouped_files), 0) +
-    ifelse(exists("comparison_files"), length(comparison_files), 0), "\n\n")
+    ifelse(exists("comparison_files"), length(comparison_files), 0) +
+    ifelse(exists("condition_top30_files"), length(condition_top30_files), 0), "\n\n")
 
 cat("📁 Main Output:\n")
 cat("  🔍 PRIMARY PLOT (all samples, horizontal bars):\n")
@@ -949,6 +1206,9 @@ cat("   ├── all_samples_horizontal/  (MAIN PLOT - all samples)\n")
 cat("   ├── triplicates_pooled/      ( pooled triplicate plot )\n")
 cat("   ├── individual_samples/      (", length(individual_files), "horizontal plots )\n")
 cat("   ├── summary_overview/        (", length(overview_files), "horizontal pages )\n")
+if (exists("condition_top30_files")) {
+  cat("   ├── condition_top30_pooled/   (", length(condition_top30_files), "condition-specific pooled plots )\n")
+}
 
 if (exists("grouped_files")) {
   cat("   ├── grouped_by_condition/    (", length(grouped_files), "horizontal plots )\n")
